@@ -1,4 +1,4 @@
-import { desc, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, or } from "drizzle-orm";
 
 import { getDb } from "@/db";
 import { blocks, matches, profiles } from "@/db/schema";
@@ -16,7 +16,12 @@ export async function GET(): Promise<Response> {
     const matchRows = await db
       .select()
       .from(matches)
-      .where(or(eq(matches.userAId, userId), eq(matches.userBId, userId)))
+      .where(
+        and(
+          isNull(matches.endedAt),
+          or(eq(matches.userAId, userId), eq(matches.userBId, userId)),
+        ),
+      )
       .orderBy(desc(matches.lastMessageAt), desc(matches.createdAt))
       // Bounds the partner profile IN query below D1's variable limit.
       .limit(50);

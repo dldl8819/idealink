@@ -1,4 +1,4 @@
-import { and, eq, or } from "drizzle-orm";
+import { and, eq, isNull, or } from "drizzle-orm";
 
 import { blocks, matches, profiles } from "@/db/schema";
 import { getDb } from "@/db";
@@ -32,6 +32,7 @@ export async function requireParticipatingMatch(
     .where(
       and(
         eq(matches.id, matchId),
+        isNull(matches.endedAt),
         or(eq(matches.userAId, userId), eq(matches.userBId, userId)),
       ),
     )

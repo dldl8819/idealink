@@ -1,7 +1,14 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
-import { blocks, profiles, reports, REPORT_REASONS } from "@/db/schema";
+import {
+  blocks,
+  matches,
+  profiles,
+  reactions,
+  reports,
+  REPORT_REASONS,
+} from "@/db/schema";
 import { ApiError, apiJson, withApi } from "@/lib/server/api";
 import { requireApiUserId } from "@/lib/server/auth";
 import { requireProfileByPublicId } from "@/lib/server/match-access";
@@ -48,32 +55,89 @@ export async function POST(request: Request): Promise<Response> {
     }
 
     const now = Math.floor(Date.now() / 1_000);
+    const activeMatchCondition = and(
+      isNull(matches.endedAt),
+      or(
+        and(
+          eq(matches.userAId, userId),
+          eq(matches.userBId, target.userId),
+        ),
+        and(
+          eq(matches.userAId, target.userId),
+          eq(matches.userBId, userId),
+        ),
+      ),
+    );
+    const pairReactionCondition = or(
+      and(
+        eq(reactions.fromUserId, userId),
+        eq(reactions.toUserId, target.userId),
+      ),
+      and(
+        eq(reactions.fromUserId, target.userId),
+        eq(reactions.toUserId, userId),
+      ),
+    );
     const blockStatement = db
       .insert(blocks)
       .values({ blockerId: userId, blockedId: target.userId, createdAt: now })
       .onConflictDoNothing({ target: [blocks.blockerId, blocks.blockedId] });
     if (action === "block") {
-      await blockStatement;
+      await db.batch([
+        blockStatement,
+        db.delete(reactions).where(pairReactionCondition),
+        db
+          .update(matches)
+          .set({ endedAt: now })
+          .where(activeMatchCondition),
+      ]);
       return apiJson({ blocked: true });
     }
 
     const reason = enumValue(body, "reason", REPORT_REASONS);
     const details = optionalString(body, "details", 1_000);
     const alsoBlock = optionalBoolean(body, "alsoBlock", true);
-    const reportStatement = db.insert(reports).values({
-      id: crypto.randomUUID(),
-      reporterId: userId,
-      reportedId: target.userId,
-      reason,
-      details,
-      createdAt: now,
-    });
+    const reportId = crypto.randomUUID();
+    const reportStatement = db
+      .insert(reports)
+      .select(sql`
+        SELECT ${reportId}, ${userId}, ${target.userId}, ${reason}, ${details}, ${now}
+        WHERE NOT EXISTS (
+          SELECT 1 FROM ${reports}
+          WHERE ${reports.reporterId} = ${userId}
+            AND ${reports.reportedId} = ${target.userId}
+            AND ${reports.createdAt} > ${now - 300}
+        )
+      `)
+      .returning({ id: reports.id });
+    let insertedReports: { id: string }[];
     if (alsoBlock) {
-      await db.batch([reportStatement, blockStatement]);
+      [insertedReports] = await db.batch([
+        reportStatement,
+        blockStatement,
+        db.delete(reactions).where(pairReactionCondition),
+        db
+          .update(matches)
+          .set({ endedAt: now })
+          .where(activeMatchCondition),
+      ]);
     } else {
-      await reportStatement;
+      insertedReports = await reportStatement;
+    }
+    if (insertedReports.length === 0) {
+      if (alsoBlock) {
+        return apiJson({ reported: true, blocked: true, duplicate: true });
+      }
+      throw new ApiError(
+        409,
+        "report_already_submitted",
+        "A report for this profile has already been submitted.",
+      );
     }
 
-    return apiJson({ reported: true, blocked: alsoBlock }, { status: 201 });
+    return apiJson(
+      { reported: true, blocked: alsoBlock, duplicate: false },
+      { status: 201 },
+    );
   });
 }

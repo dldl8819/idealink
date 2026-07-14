@@ -11,6 +11,7 @@ const [
   authSource,
   validationSource,
   profileSource,
+  matchAccessSource,
   schemaSource,
   discoverRouteSource,
   matchesRouteSource,
@@ -24,6 +25,7 @@ const [
   readSource("lib/server/auth.ts"),
   readSource("lib/server/validation.ts"),
   readSource("lib/server/profile.ts"),
+  readSource("lib/server/match-access.ts"),
   readSource("db/schema.ts"),
   readSource("app/api/discover/route.ts"),
   readSource("app/api/matches/route.ts"),
@@ -315,4 +317,194 @@ test("requires JSON media types before every mutating API body is parsed", () =>
   ]) {
     assert.match(routeSource, /readJsonObject\(request\)/);
   }
+});
+
+test("requires an explicit adult confirmation at the server boundary", () => {
+  const onboardingParser = sourceBetween(
+    profileSource,
+    /export function profileAndPreferencesFromBody/,
+    /type ProfileRow/,
+  );
+
+  assert.match(onboardingParser, /body\.adultConfirmed\s*!==\s*true/);
+  assert.match(onboardingParser, /adult_confirmation_required/);
+  assert.match(meRouteSource, /profileAndPreferencesFromBody\(await readJsonObject\(request\)\)/);
+  assert.match(
+    appSource,
+    /body:\s*JSON\.stringify\(\{[\s\S]*?adultConfirmed:\s*true[\s\S]*?\}\)/,
+  );
+  assert.match(appSource, /19세 이상 자기확인/);
+});
+
+test("stores style tags independently and returns them through profile mappers", () => {
+  const profileSchema = sourceBetween(
+    schemaSource,
+    /export const profiles = sqliteTable/,
+    /export const preferences = sqliteTable/,
+  );
+  const inputParser = sourceBetween(
+    profileSource,
+    /export function parseProfileInput/,
+    /export function parsePreferenceInput/,
+  );
+  const publicMapper = sourceBetween(
+    profileSource,
+    /export function toPublicProfile/,
+    /export function toOwnProfile/,
+  );
+  const ownMapper = sourceBetween(
+    profileSource,
+    /export function toOwnProfile/,
+    /export function toPreferenceResponse/,
+  );
+
+  assert.match(profileSchema, /appearance:\s*text\("appearance"\)/);
+  assert.match(
+    profileSchema,
+    /styleTags:\s*text\("style_tags",\s*\{\s*mode:\s*"json"\s*\}\)/,
+  );
+  assert.match(
+    profileSchema,
+    /styleTags:[\s\S]*?\.default\(sql`'\[\]'`\)/,
+  );
+  assert.match(inputParser, /styleTags:[\s\S]*stringArray\(input,\s*"styleTags"/);
+  assert.match(publicMapper, /styleTags:\s*visible\.has\("appearance"\)\s*\?\s*profile\.styleTags\s*:\s*null/);
+  assert.match(ownMapper, /styleTags:\s*profile\.styleTags/);
+  assert.match(meRouteSource, /profile:\s*payload\.profile/);
+});
+
+test("limits match lists and messaging to active matches", () => {
+  const matchGuard = sourceBetween(
+    matchAccessSource,
+    /export async function requireParticipatingMatch/,
+    /export function otherParticipantId/,
+  );
+
+  assert.match(matchGuard, /eq\(matches\.id,\s*matchId\)/);
+  assert.match(matchGuard, /isNull\(matches\.endedAt\)/);
+  assert.match(matchesRouteSource, /isNull\(matches\.endedAt\)/);
+  assert.match(messagesRouteSource, /requireParticipatingMatch\(db,\s*matchId,\s*userId\)/);
+  assert.match(messagesRouteSource, /\$\{matches\.endedAt\}\s+IS NULL/);
+});
+
+test("ends matches and clears stale reactions on block without unblock revival", () => {
+  const nonLikeReaction = sourceBetween(
+    reactionsRouteSource,
+    /if \(type !== "like"\)/,
+    /const newMatchId/,
+  );
+  const unblockAction = sourceBetween(
+    safetyRouteSource,
+    /if \(action === "unblock"\)/,
+    /const now/,
+  );
+  const blockAction = sourceBetween(
+    safetyRouteSource,
+    /if \(action === "block"\)/,
+    /const reason/,
+  );
+
+  assert.match(nonLikeReaction, /set\(\{\s*endedAt:\s*now\s*\}\)/);
+  assert.match(nonLikeReaction, /isNull\(matches\.endedAt\)/);
+  assert.match(blockAction, /set\(\{\s*endedAt:\s*now\s*\}\)/);
+  assert.match(blockAction, /delete\(reactions\)\.where\(pairReactionCondition\)/);
+  assert.doesNotMatch(unblockAction, /matches|endedAt/);
+  assert.doesNotMatch(unblockAction, /reactions/);
+  assert.match(
+    reactionsRouteSource,
+    /\.insert\(reactions\)\s*\.select\(sql`[\s\S]*WHERE NOT EXISTS \([\s\S]*FROM \$\{blocks\}/,
+  );
+});
+
+test("enforces the message rate limit in the insert and returns retry guidance", () => {
+  const postHandler = messagesRouteSource.slice(
+    messagesRouteSource.search(/export async function POST/),
+  );
+
+  assert.match(messagesRouteSource, /MESSAGE_LIMIT_PER_MINUTE\s*=\s*\d+/);
+  assert.match(
+    postHandler,
+    /\.insert\(messages\)\s*\.select\(sql`[\s\S]*SELECT COUNT\(\*\) FROM \$\{messages\}[\s\S]*\$\{messages\.createdAt\}\s*>\s*\$\{now\s*-\s*60\}/,
+  );
+  assert.match(postHandler, /429,\s*"message_rate_limited"/);
+  assert.match(postHandler, /"retry-after":\s*"\d+"/);
+});
+
+test("deduplicates recent reports while always applying requested blocking", () => {
+  const reportsStart = schemaSource.search(/export const reports = sqliteTable/);
+  assert.notEqual(reportsStart, -1, "Missing reports schema");
+  const reportsSchema = schemaSource.slice(reportsStart);
+
+  assert.doesNotMatch(reportsSchema, /reports_pair_unique/);
+  assert.match(
+    reportsSchema,
+    /index\("reports_pair_created_idx"\)\.on\(\s*table\.reporterId,\s*table\.reportedId,\s*table\.createdAt/,
+  );
+  assert.match(
+    safetyRouteSource,
+    /\.insert\(reports\)\s*\.select\(sql`[\s\S]*WHERE NOT EXISTS \([\s\S]*\$\{reports\.createdAt\}\s*>\s*\$\{now\s*-\s*300\}/,
+  );
+  assert.match(
+    safetyRouteSource,
+    /if \(alsoBlock\) \{[\s\S]*blockStatement,[\s\S]*delete\(reactions\)\.where\(pairReactionCondition\)[\s\S]*set\(\{ endedAt: now \}\)/,
+  );
+  assert.match(safetyRouteSource, /duplicate:\s*true/);
+  assert.match(safetyRouteSource, /report_already_submitted/);
+});
+
+test("isolates chat state and stale responses when switching rooms", () => {
+  const messageLoader = sourceBetween(
+    appSource,
+    /const loadMessages = useCallback/,
+    /useEffect\(\(\) => \{\s*if \(!signedIn \|\| !activeChat/,
+  );
+  const chatSelector = sourceBetween(
+    appSource,
+    /const selectChat = \(entry: ChatEntry\)/,
+    /const openChat/,
+  );
+  const messageSender = sourceBetween(
+    appSource,
+    /const sendMessage = async/,
+    /const toggleCollectionValue/,
+  );
+
+  assert.match(messageLoader, /messageRequestRef\.current\s*!==\s*requestId/);
+  assert.match(messageLoader, /activeMatchIdRef\.current\s*!==\s*matchId/);
+  assert.match(chatSelector, /messageRequestRef\.current\s*\+=\s*1/);
+  assert.match(chatSelector, /activeMatchIdRef\.current\s*=\s*entry\.matchId/);
+  assert.match(chatSelector, /setMessages\([^;]+\);[\s\S]*setMessageDraft\(""\)/);
+  assert.match(messageSender, /const targetMatchId = activeMatchId/);
+  assert.match(messageSender, /activeMatchIdRef\.current\s*===\s*targetMatchId/);
+});
+
+test("hides the unimplemented likes experience for signed-in users", () => {
+  assert.match(appSource, /!signedIn\s*&&\s*section\s*===\s*"likes"/);
+  assert.match(
+    appSource,
+    /NAV_ITEMS\.filter\(\(item\)\s*=>\s*!signedIn\s*\|\|\s*item\.id\s*!==\s*"likes"\)/,
+  );
+});
+
+test("keeps profile, preference, database, and UI height bounds at 120 to 230", () => {
+  assert.match(
+    profileSource,
+    /heightCm:\s*integerValue\(input,\s*"heightCm",\s*120,\s*230\)/,
+  );
+  assert.match(
+    profileSource,
+    /minHeightCm\s*=\s*integerValue\(input,\s*"minHeightCm",\s*120,\s*230\)/,
+  );
+  assert.match(
+    profileSource,
+    /maxHeightCm\s*=\s*integerValue\(input,\s*"maxHeightCm",\s*120,\s*230\)/,
+  );
+  assert.match(
+    schemaSource,
+    /heightCm\}\s*>=\s*120\s+AND\s+\$\{table\.heightCm\}\s*<=\s*230/,
+  );
+  assert.match(appSource, /type="range"\s+min="120"\s+max="230"/);
+  assert.ok(
+    [...appSource.matchAll(/type="number"\s+min="120"\s+max="230"/g)].length >= 2,
+  );
 });

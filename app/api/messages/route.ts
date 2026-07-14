@@ -1,7 +1,7 @@
-import { and, desc, eq, isNull, lt, ne, or } from "drizzle-orm";
+import { and, desc, eq, isNull, lt, ne, or, sql } from "drizzle-orm";
 
 import { getDb } from "@/db";
-import { matches, messages } from "@/db/schema";
+import { blocks, matches, messages } from "@/db/schema";
 import { ApiError, apiJson, withApi } from "@/lib/server/api";
 import { requireApiUserId } from "@/lib/server/auth";
 import {
@@ -17,6 +17,8 @@ import {
 } from "@/lib/server/validation";
 
 export const dynamic = "force-dynamic";
+
+const MESSAGE_LIMIT_PER_MINUTE = 20;
 
 function parseLimit(value: string | null): number {
   if (value === null) return 50;
@@ -117,19 +119,63 @@ export async function POST(request: Request): Promise<Response> {
 
     const now = Math.floor(Date.now() / 1_000);
     const id = crypto.randomUUID();
-    await db.batch([
-      db.insert(messages).values({
-        id,
-        matchId,
-        senderId: userId,
-        body: messageBody,
-        createdAt: now,
-      }),
+    const messageStatement = db
+      .insert(messages)
+      .select(sql`
+        SELECT ${id}, ${matchId}, ${userId}, ${messageBody}, ${now}, NULL
+        WHERE (
+          SELECT COUNT(*) FROM ${messages}
+          WHERE ${messages.senderId} = ${userId}
+            AND ${messages.createdAt} > ${now - 60}
+        ) < ${MESSAGE_LIMIT_PER_MINUTE}
+        AND EXISTS (
+          SELECT 1 FROM ${matches}
+          WHERE ${matches.id} = ${matchId}
+            AND ${matches.endedAt} IS NULL
+            AND (
+              ${matches.userAId} = ${userId}
+              OR ${matches.userBId} = ${userId}
+            )
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM ${blocks}
+          WHERE (
+            ${blocks.blockerId} = ${userId}
+            AND ${blocks.blockedId} = ${partnerId}
+          ) OR (
+            ${blocks.blockerId} = ${partnerId}
+            AND ${blocks.blockedId} = ${userId}
+          )
+        )
+      `)
+      .returning({ id: messages.id });
+    const [insertedMessages] = await db.batch([
+      messageStatement,
       db
         .update(matches)
         .set({ lastMessageAt: now })
-        .where(eq(matches.id, matchId)),
+        .where(
+          and(
+            eq(matches.id, matchId),
+            isNull(matches.endedAt),
+            sql`EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.id} = ${id})`,
+          ),
+        ),
     ]);
+    if (insertedMessages.length === 0) {
+      const currentMatch = await requireParticipatingMatch(db, matchId, userId);
+      await requireMessagingAllowed(
+        db,
+        userId,
+        otherParticipantId(currentMatch, userId),
+      );
+      throw new ApiError(
+        429,
+        "message_rate_limited",
+        "Please wait before sending more messages.",
+        { "retry-after": "60" },
+      );
+    }
 
     return apiJson(
       {

@@ -40,6 +40,7 @@ export type ProfileInput = {
   drinking: DrinkingOption;
   religion: ReligionOption;
   appearance: string;
+  styleTags: string[];
   bio: string;
   interests: string[];
   visibleFields: VisibleProfileField[];
@@ -79,6 +80,13 @@ export function parseProfileInput(value: unknown): ProfileInput {
     drinking: enumValue(input, "drinking", DRINKING_OPTIONS),
     religion: enumValue(input, "religion", RELIGION_OPTIONS),
     appearance: optionalString(input, "appearance", 500),
+    styleTags:
+      input.styleTags === undefined
+        ? []
+        : stringArray(input, "styleTags", {
+            maxItems: 8,
+            itemMaxLength: 30,
+          }),
     bio: optionalString(input, "bio", 1_000),
     interests: stringArray(input, "interests", {
       maxItems: 12,
@@ -140,6 +148,14 @@ export function profileAndPreferencesFromBody(body: JsonObject): {
   profile: ProfileInput;
   preferences: PreferenceInput;
 } {
+  if (body.adultConfirmed !== true) {
+    throw new ApiError(
+      400,
+      "adult_confirmation_required",
+      "You must confirm that you are at least 19 years old.",
+    );
+  }
+
   return {
     profile: parseProfileInput(body.profile),
     preferences: parsePreferenceInput(body.preferences),
@@ -169,6 +185,7 @@ export function toPublicProfile(profile: ProfileRow) {
     drinking: visible.has("drinking") ? profile.drinking : null,
     religion: visible.has("religion") ? profile.religion : null,
     appearance: visible.has("appearance") ? profile.appearance : null,
+    styleTags: visible.has("appearance") ? profile.styleTags : null,
     bio: visible.has("bio") ? profile.bio : null,
     interests: visible.has("interests") ? profile.interests : null,
   };
@@ -186,6 +203,7 @@ export function toOwnProfile(profile: ProfileRow) {
     drinking: profile.drinking,
     religion: profile.religion,
     appearance: profile.appearance,
+    styleTags: profile.styleTags,
     bio: profile.bio,
     interests: profile.interests,
     visibleFields: profile.visibleFields,

@@ -1,7 +1,7 @@
 "use client";
 
 import type { CSSProperties, FormEvent } from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { demoRankedMatches, demoUserProfile } from "../lib/demo-data";
 
 type AppSection = "discover" | "likes" | "chats" | "profile";
@@ -51,6 +51,7 @@ type ApiOwnProfile = {
   appearance?: string | null;
   bio?: string | null;
   interests?: string[] | null;
+  styleTags?: string[] | null;
   visibleFields?: ApiVisibleField[] | null;
 };
 
@@ -88,6 +89,7 @@ type ApiPublicProfile = {
   appearance?: string | null;
   bio?: string | null;
   interests?: string[] | null;
+  styleTags?: string[] | null;
 };
 
 type ApiDiscoverCandidate = {
@@ -239,6 +241,7 @@ type ChatMessage = {
   mine: boolean;
   body: string;
   time: string;
+  createdAt: number | null;
 };
 
 const CURRENT_YEAR = new Date().getUTCFullYear();
@@ -469,6 +472,9 @@ function normalizeOwnProfile(
     appearance:
       typeof value.appearance === "string" ? value.appearance : fallback.appearance,
     bio: typeof value.bio === "string" ? value.bio : fallback.bio,
+    styles: Array.isArray(value.styleTags)
+      ? safeStrings(value.styleTags, 8)
+      : fallback.styles,
     interests: Array.isArray(value.interests)
       ? safeStrings(value.interests)
       : fallback.interests,
@@ -576,10 +582,7 @@ function publicProfileToCandidate(
       typeof value.bio === "string" && value.bio.trim()
         ? value.bio.trim()
         : "소개는 아직 공개되지 않았어요.",
-    styleTags:
-      typeof value.appearance === "string" && value.appearance.trim()
-        ? [value.appearance.trim()]
-        : [],
+    styleTags: safeStrings(value.styleTags, 8),
     interests: safeStrings(value.interests),
     portrait: {
       ...palette,
@@ -602,7 +605,7 @@ function recommendationReasons(tags: unknown): string[] {
     .filter((reason): reason is string => Boolean(reason));
   return reasons.length > 0
     ? reasons.slice(0, 3)
-    : ["서로 직접 입력한 공개 프로필과 선호 조건을 기준으로 추천했어요."];
+    : ["서로 설정한 필수 조건을 모두 통과한 추천이에요."];
 }
 
 function normalizeDiscoverResponse(value: ApiDiscoverResponse): UiMatch[] {
@@ -703,18 +706,21 @@ const INITIAL_MESSAGES: ChatMessage[] = [
     mine: false,
     body: "안녕하세요! 전시 좋아하신다고 해서 반가웠어요.",
     time: "오후 7:42",
+    createdAt: null,
   },
   {
     id: 2,
     mine: true,
     body: "저도 반가워요. 요즘 기억에 남은 전시가 있나요?",
     time: "오후 7:45",
+    createdAt: null,
   },
   {
     id: 3,
     mine: false,
     body: "사진전 하나가 좋았어요. 천천히 이야기 나눠봐요 🙂",
     time: "오후 7:47",
+    createdAt: null,
   },
 ];
 
@@ -811,7 +817,28 @@ function apiMessageToChatMessage(
           minute: "2-digit",
         }).format(createdAt)
       : "방금",
+    createdAt:
+      typeof value.createdAt === "number" && Number.isFinite(value.createdAt)
+        ? value.createdAt
+        : null,
   };
+}
+
+function mergeChatMessages(
+  current: readonly ChatMessage[],
+  incoming: readonly ChatMessage[],
+): ChatMessage[] {
+  const merged = new Map<string, ChatMessage>();
+  for (const message of [...current, ...incoming]) {
+    merged.set(String(message.id), message);
+  }
+  return [...merged.values()].sort((first, second) => {
+    if (first.createdAt === null || second.createdAt === null) return 0;
+    return (
+      first.createdAt - second.createdAt ||
+      String(first.id).localeCompare(String(second.id))
+    );
+  });
 }
 
 export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
@@ -824,6 +851,7 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
   const [editorTab, setEditorTab] = useState<EditorTab>("profile");
   const [matchOpen, setMatchOpen] = useState(false);
   const [safetyOpen, setSafetyOpen] = useState(false);
+  const [safetyGuideOpen, setSafetyGuideOpen] = useState(false);
   const [safetyTarget, setSafetyTarget] = useState<UiMatch | null>(null);
   const [activeChat, setActiveChat] = useState(false);
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
@@ -843,6 +871,9 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
     signedIn ? [] : INITIAL_MESSAGES,
   );
   const messageRequestRef = useRef(0);
+  const activeMatchIdRef = useRef<string | null>(null);
+  const [messageNextBefore, setMessageNextBefore] = useState<string | null>(null);
+  const [messageHistoryLoading, setMessageHistoryLoading] = useState(false);
   const [messageDraft, setMessageDraft] = useState("");
   const [chatNotice, setChatNotice] = useState<string | null>(null);
   const [toast, setToast] = useState<{
@@ -868,6 +899,7 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
   const [busyAction, setBusyAction] = useState<
     "reaction" | "profile" | "message" | "safety" | null
   >(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   const currentMatch =
     matches.length > 0 ? matches[candidateIndex % matches.length] : null;
@@ -990,9 +1022,12 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
             : "아직 상호 좋아요가 확인된 매치가 없어요.",
         );
         const first = entries[0] ?? null;
+        activeMatchIdRef.current = first?.matchId ?? null;
         setActiveMatchId(first?.matchId ?? null);
         setChatMatch(first?.match ?? null);
         setMessages([]);
+        setMessageNextBefore(null);
+        setMessageDraft("");
         setChatNotice(null);
       } catch (error: unknown) {
         if (!active) return;
@@ -1005,8 +1040,10 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
           ),
         );
         setActiveMatchId(null);
+        activeMatchIdRef.current = null;
         setChatMatch(null);
         setMessages([]);
+        setMessageNextBefore(null);
       }
     };
 
@@ -1016,7 +1053,9 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
       active = false;
       controller.abort();
     };
-  }, [signedIn]);
+  }, [reloadKey, signedIn]);
+
+  const retryAppData = () => setReloadKey((current) => current + 1);
 
   const nextCandidate = () => {
     if (matches.length === 0) return;
@@ -1094,6 +1133,7 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
         if (typeof matchId !== "string" || !matchId) {
           throw new ApiRequestError(502);
         }
+        activeMatchIdRef.current = matchId;
         setActiveMatchId(matchId);
         setChatMatch(selectedMatch);
         setChatEntries((current) => [
@@ -1127,41 +1167,93 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
     }
   };
 
-  const loadMessages = async (matchId: string) => {
+  const loadMessages = useCallback(async (
+    matchId: string,
+    options: { silent?: boolean; before?: string } = {},
+  ) => {
     const requestId = messageRequestRef.current + 1;
     messageRequestRef.current = requestId;
-    setChatNotice("대화를 불러오는 중이에요.");
+    const isHistoryRequest = Boolean(options.before);
+    if (isHistoryRequest) setMessageHistoryLoading(true);
+    if (!options.silent && !isHistoryRequest) {
+      setChatNotice("대화를 불러오는 중이에요.");
+    }
     try {
       const params = new URLSearchParams({ matchId, limit: "50" });
+      if (options.before) params.set("before", options.before);
       const response = await requestJson<ApiMessagesResponse>(
         `/api/messages?${params.toString()}`,
       );
       if (!response || !Array.isArray(response.messages)) {
         throw new ApiRequestError(502);
       }
-      if (messageRequestRef.current !== requestId) return;
+      if (
+        messageRequestRef.current !== requestId ||
+        activeMatchIdRef.current !== matchId
+      ) {
+        return;
+      }
       const loaded = response.messages.flatMap((message) => {
         const normalized = apiMessageToChatMessage(message);
         return normalized ? [normalized] : [];
       });
-      setMessages(loaded);
-      setChatNotice(
-        loaded.length === 0 ? "아직 메시지가 없어요. 다정하게 인사해 보세요." : null,
-      );
+      if (isHistoryRequest || options.silent) {
+        setMessages((current) => mergeChatMessages(current, loaded));
+      } else {
+        setMessages(loaded);
+      }
+      if (!options.silent) {
+        setMessageNextBefore(response.nextBefore ?? null);
+        setChatNotice(
+          loaded.length === 0 && !isHistoryRequest
+            ? "아직 메시지가 없어요. 다정하게 인사해 보세요."
+            : null,
+        );
+      }
     } catch (error: unknown) {
-      if (messageRequestRef.current !== requestId) return;
-      setMessages([]);
+      if (
+        messageRequestRef.current !== requestId ||
+        activeMatchIdRef.current !== matchId ||
+        options.silent
+      ) {
+        return;
+      }
+      if (!isHistoryRequest) setMessages([]);
       setChatNotice(
         operationError(error, "대화를 불러오지 못했어요. 잠시 후 다시 시도해 주세요."),
       );
+    } finally {
+      if (isHistoryRequest && activeMatchIdRef.current === matchId) {
+        setMessageHistoryLoading(false);
+      }
     }
+  }, []);
+
+  useEffect(() => {
+    if (!signedIn || !activeChat || !activeMatchId) return;
+    const matchId = activeMatchId;
+    const intervalId = window.setInterval(() => {
+      void loadMessages(matchId, { silent: true });
+    }, 10_000);
+    return () => window.clearInterval(intervalId);
+  }, [activeChat, activeMatchId, loadMessages, signedIn]);
+
+  const loadOlderMessages = () => {
+    const matchId = activeMatchIdRef.current;
+    if (!matchId || !messageNextBefore || messageHistoryLoading) return;
+    void loadMessages(matchId, { before: messageNextBefore });
   };
 
   const selectChat = (entry: ChatEntry) => {
+    messageRequestRef.current += 1;
+    activeMatchIdRef.current = entry.matchId;
     setActiveMatchId(entry.matchId);
     setChatMatch(entry.match);
     setActiveChat(true);
     setMessages(entry.matchId === null ? INITIAL_MESSAGES : []);
+    setMessageNextBefore(null);
+    setMessageHistoryLoading(false);
+    setMessageDraft("");
     setChatNotice(null);
     if (signedIn && entry.matchId) void loadMessages(entry.matchId);
   };
@@ -1170,7 +1262,13 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
     setMatchOpen(false);
     setSection("chats");
     setActiveChat(true);
-    if (signedIn && activeMatchId) void loadMessages(activeMatchId);
+    setMessageDraft("");
+    setMessageNextBefore(null);
+    if (signedIn && activeMatchId) {
+      activeMatchIdRef.current = activeMatchId;
+      setMessages([]);
+      void loadMessages(activeMatchId);
+    }
     if (signedIn && currentMatch?.candidate.profileId) {
       removeCurrentCandidate(currentMatch.candidate.profileId);
     }
@@ -1183,12 +1281,13 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
     if (!signedIn) {
       setMessages((current) => [
         ...current,
-        { id: Date.now(), mine: true, body, time: "방금" },
+        { id: Date.now(), mine: true, body, time: "방금", createdAt: null },
       ]);
       setMessageDraft("");
       return;
     }
-    if (!activeMatchId) {
+    const targetMatchId = activeMatchId;
+    if (!targetMatchId) {
       showToast("상호 매치가 확인된 대화에서만 메시지를 보낼 수 있어요.", "error");
       return;
     }
@@ -1196,15 +1295,17 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
     try {
       const response = await requestJson<ApiMessageResponse>("/api/messages", {
         method: "POST",
-        body: JSON.stringify({ matchId: activeMatchId, body }),
+        body: JSON.stringify({ matchId: targetMatchId, body }),
       });
       const sent = response.message
         ? apiMessageToChatMessage(response.message)
         : null;
       if (!sent) throw new ApiRequestError(502);
-      setMessages((current) => [...current, sent]);
-      setMessageDraft("");
-      setChatNotice(null);
+      if (activeMatchIdRef.current === targetMatchId) {
+        setMessages((current) => mergeChatMessages(current, [sent]));
+        setMessageDraft("");
+        setChatNotice(null);
+      }
     } catch (error: unknown) {
       showToast(
         operationError(error, "메시지를 보내지 못했어요. 잠시 후 다시 시도해 주세요."),
@@ -1240,6 +1341,10 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
       showToast("프로필 별칭은 두 글자 이상 입력해 주세요.", "error");
       return;
     }
+    if (profile.height < 120 || profile.height > 230) {
+      showToast("키는 120cm에서 230cm 사이로 입력해 주세요.", "error");
+      return;
+    }
     if (
       preferences.preferredGenders.length === 0 ||
       preferences.preferredRelationshipGoals.length === 0
@@ -1249,9 +1354,11 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
     }
     if (
       preferences.minAge > preferences.maxAge ||
-      preferences.minHeightCm > preferences.maxHeightCm
+      preferences.minHeightCm > preferences.maxHeightCm ||
+      preferences.minHeightCm < 120 ||
+      preferences.maxHeightCm > 230
     ) {
-      showToast("선호 범위의 최솟값이 최댓값보다 클 수 없어요.", "error");
+      showToast("선호 범위를 다시 확인해 주세요.", "error");
       return;
     }
     if (!signedIn) {
@@ -1279,12 +1386,14 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
             smoking: SMOKING_TO_API[profile.smoking],
             drinking: DRINKING_TO_API[profile.drinking],
             religion: RELIGION_TO_API[profile.religion],
-            appearance: profile.appearance.trim() || profile.styles.join(", "),
+            appearance: profile.appearance.trim(),
             bio: profile.bio.trim(),
             interests: profile.interests,
+            styleTags: profile.styles,
             visibleFields: profile.visibleFields,
           },
           preferences,
+          adultConfirmed: true,
         }),
       });
       if (!response?.profile || !response.preferences) {
@@ -1327,6 +1436,10 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
   };
 
   const openSafety = (target: UiMatch | null) => {
+    if (!target) {
+      setSafetyGuideOpen(true);
+      return;
+    }
     setSafetyTarget(target);
     setSafetyOpen(true);
   };
@@ -1378,8 +1491,11 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
         );
         if (chatMatch?.candidate.profileId === profileId) {
           setChatMatch(null);
+          activeMatchIdRef.current = null;
           setActiveMatchId(null);
           setMessages([]);
+          setMessageNextBefore(null);
+          setMessageDraft("");
           setActiveChat(false);
         }
       }
@@ -1464,6 +1580,7 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
                 <DiscoveryPlaceholder
                   status={discoveryStatus}
                   message={discoveryMessage}
+                  onRetry={retryAppData}
                   onProfile={() => {
                     setEditorTab("profile");
                     setEditorOpen(true);
@@ -1472,7 +1589,7 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
               )
             )}
 
-            {section === "likes" && (
+            {!signedIn && section === "likes" && (
               <LikesView
                 matches={signedIn ? [] : matches.slice(0, 3)}
                 signedIn={signedIn}
@@ -1496,10 +1613,20 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
                 messages={messages}
                 draft={messageDraft}
                 onOpen={selectChat}
-                onBack={() => setActiveChat(false)}
+                onBack={() => {
+                  setActiveChat(false);
+                  setMessageDraft("");
+                }}
                 onDraft={setMessageDraft}
                 onSend={(event) => void sendMessage(event)}
                 onSafety={() => openSafety(chatMatch)}
+                onRefresh={() => {
+                  if (activeMatchId) void loadMessages(activeMatchId);
+                }}
+                onLoadOlder={loadOlderMessages}
+                hasOlder={Boolean(messageNextBefore)}
+                historyLoading={messageHistoryLoading}
+                onRetry={retryAppData}
                 notice={chatNotice}
                 sending={busyAction === "message"}
                 signedIn={signedIn}
@@ -1515,13 +1642,14 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
                 completion={profileCompletion}
                 status={profileStatus}
                 onEdit={() => setEditorOpen(true)}
-                onSafety={() => openSafety(currentMatch ?? chatMatch)}
+                onSafetyGuide={() => setSafetyGuideOpen(true)}
+                onRetry={retryAppData}
               />
             )}
           </div>
 
           <nav className="bottom-nav" aria-label="주요 메뉴">
-            {NAV_ITEMS.map((item) => (
+            {NAV_ITEMS.filter((item) => !signedIn || item.id !== "likes").map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -1549,7 +1677,7 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
             <ScoreRing score={currentMatch?.score ?? 0} />
             <div>
               <strong>양방향 취향 연결도</strong>
-              <p>한쪽만 만족하는 추천은 낮게 평가해요.</p>
+              <p>서로의 필수 조건을 통과한 뒤 공개된 공통점을 점수화해요.</p>
             </div>
           </div>
         </div>
@@ -1602,12 +1730,17 @@ export function IdeaLinkApp({ signedIn }: { signedIn: boolean }) {
         />
       )}
 
-      {safetyOpen && (
+      {safetyOpen && safetyTarget && (
         <SafetyDialog
+          targetAlias={cleanAlias(safetyTarget.candidate.alias)}
           onClose={() => setSafetyOpen(false)}
           onAction={(action) => void handleSafetyAction(action)}
           busy={busyAction === "safety"}
         />
+      )}
+
+      {safetyGuideOpen && (
+        <SafetyGuideDialog onClose={() => setSafetyGuideOpen(false)} />
       )}
 
       {toast && (
@@ -1624,10 +1757,12 @@ function DiscoveryPlaceholder({
   status,
   message,
   onProfile,
+  onRetry,
 }: {
   status: LoadStatus;
   message: string;
   onProfile: () => void;
+  onRetry: () => void;
 }) {
   return (
     <section className="simple-view" aria-labelledby="discover-empty-title">
@@ -1649,6 +1784,11 @@ function DiscoveryPlaceholder({
       {status === "missing" && (
         <button type="button" className="primary-button" onClick={onProfile}>
           내 정보와 선호 조건 확인하기
+        </button>
+      )}
+      {status === "error" && (
+        <button type="button" className="primary-button" onClick={onRetry}>
+          다시 시도하기
         </button>
       )}
     </section>
@@ -1716,7 +1856,7 @@ function DiscoverView({
               </h3>
               <p>{metadata.length > 0 ? metadata.join(" · ") : "공개된 기본 정보가 없어요"}</p>
             </div>
-            <span className="verified-pill">19세 이상</span>
+            <span className="verified-pill">19세 이상 자기확인</span>
           </div>
 
           <p className="profile-intro">{candidate.introduction}</p>
@@ -1849,6 +1989,11 @@ function ChatsView({
   onDraft,
   onSend,
   onSafety,
+  onRefresh,
+  onLoadOlder,
+  hasOlder,
+  historyLoading,
+  onRetry,
   notice,
   sending,
   signedIn,
@@ -1867,12 +2012,29 @@ function ChatsView({
   onDraft: (value: string) => void;
   onSend: (event: FormEvent<HTMLFormElement>) => void;
   onSafety: () => void;
+  onRefresh: () => void;
+  onLoadOlder: () => void;
+  hasOlder: boolean;
+  historyLoading: boolean;
+  onRetry: () => void;
   notice: string | null;
   sending: boolean;
   signedIn: boolean;
   listStatus: LoadStatus;
   listNotice: string;
 }) {
+  const messageListRef = useRef<HTMLDivElement>(null);
+  const latestMessageId = messages.at(-1)?.id;
+
+  useEffect(() => {
+    if (!active || latestMessageId === undefined) return;
+    const frame = window.requestAnimationFrame(() => {
+      const messageList = messageListRef.current;
+      if (messageList) messageList.scrollTop = messageList.scrollHeight;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [active, activeMatchId, latestMessageId]);
+
   if (entries.length === 0) {
     return (
       <section className="simple-view" aria-labelledby="chats-empty-title">
@@ -1894,6 +2056,11 @@ function ChatsView({
                   ? "상호 좋아요가 확인되면 이곳에서 대화를 시작할 수 있어요."
                 : "가상 추천에서 매칭 흐름을 체험해 보세요."}
             </p>
+            {signedIn && listStatus === "error" && (
+              <button type="button" className="inline-retry" onClick={onRetry}>
+                다시 시도
+              </button>
+            )}
           </div>
         </div>
       </section>
@@ -1964,20 +2131,33 @@ function ChatsView({
         <Portrait profile={match.candidate} size="small" />
         <div>
           <strong>{cleanAlias(match.candidate.alias)}</strong>
-          <span>매칭됨 · 서로 좋아요</span>
+          <span>매칭됨 · 10초마다 새 메시지 확인</span>
         </div>
-        <button type="button" onClick={onSafety} aria-label="채팅 안전 메뉴">···</button>
+        <div className="chat-header-actions">
+          <button type="button" onClick={onRefresh} aria-label="메시지 새로고침">↻</button>
+          <button type="button" onClick={onSafety} aria-label="채팅 안전 메뉴">···</button>
+        </div>
       </header>
 
       <div className="chat-safety-note">
         연락처·계좌·정확한 위치 공유를 재촉하면 대화를 멈추고 신고해 주세요.
       </div>
 
-      <div className="message-list" aria-live="polite">
+      <div className="message-list" aria-live="polite" ref={messageListRef}>
         {activeScore === null ? (
           <div className="match-day">상호 좋아요로 연결된 대화</div>
         ) : (
           <div className="match-day">오늘, 취향 연결도 {activeScore}</div>
+        )}
+        {hasOlder && (
+          <button
+            type="button"
+            className="older-messages-button"
+            onClick={onLoadOlder}
+            disabled={historyLoading}
+          >
+            {historyLoading ? "이전 메시지 불러오는 중…" : "이전 메시지 보기"}
+          </button>
         )}
         {notice && <div className="match-day">{notice}</div>}
         {messages.map((message) => (
@@ -2011,14 +2191,16 @@ function ProfileView({
   completion,
   status,
   onEdit,
-  onSafety,
+  onSafetyGuide,
+  onRetry,
 }: {
   signedIn: boolean;
   profile: ProfileState;
   completion: number;
   status: LoadStatus;
   onEdit: () => void;
-  onSafety: () => void;
+  onSafetyGuide: () => void;
+  onRetry: () => void;
 }) {
   return (
     <section className="simple-view profile-view" aria-labelledby="profile-title">
@@ -2053,6 +2235,11 @@ function ProfileView({
                   : "내 정보를 불러오지 못했어요"}
             </strong>
             <p>서버 응답 없이 가상 내 정보로 표시하지 않아요.</p>
+            {status === "error" && (
+              <button type="button" className="inline-retry" onClick={onRetry}>
+                다시 시도
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -2086,8 +2273,8 @@ function ProfileView({
         <button type="button" onClick={onEdit} disabled={signedIn && status !== "ready" && status !== "missing"}>
           <span>◇</span><div><strong>원하는 상대 설정</strong><p>필수 조건과 선호도를 따로 정해요</p></div><i>→</i>
         </button>
-        <button type="button" onClick={onSafety}>
-          <span>✓</span><div><strong>안전 센터</strong><p>차단, 신고, 개인정보 관리</p></div><i>→</i>
+        <button type="button" onClick={onSafetyGuide}>
+          <span>✓</span><div><strong>안전 이용 안내</strong><p>개인정보 보호와 상대별 신고 방법 확인</p></div><i>→</i>
         </button>
       </div>
     </section>
@@ -2226,8 +2413,8 @@ function ProfileEditor({
 
                 <label className="field-block range-field">
                   <span>키 <strong>{profile.height}cm</strong></span>
-                  <input type="range" min="145" max="195" value={profile.height} onChange={(event) => onProfile((current) => ({ ...current, height: Number(event.target.value) }))} />
-                  <div><small>145cm</small><small>195cm</small></div>
+                  <input type="range" min="120" max="230" value={profile.height} onChange={(event) => onProfile((current) => ({ ...current, height: Number(event.target.value) }))} />
+                  <div><small>120cm</small><small>230cm</small></div>
                 </label>
 
                 <OptionField label="원하는 관계" options={Object.keys(GOAL_TO_API) as GoalLabel[]} value={profile.goal} onChange={(goal) => onProfile((current) => ({ ...current, goal }))} />
@@ -2293,7 +2480,7 @@ function ProfileEditor({
               <>
                 <div className="preference-intro">
                   <span>✦</span>
-                  <div><strong>중요한 조건부터 알려주세요</strong><p>‘필수’는 후보를 거르고, ‘선호’는 추천 순서에만 반영해요.</p></div>
+                  <div><strong>선택한 조건은 모두 필수로 적용돼요</strong><p>두 사람 모두 서로의 범위를 충족할 때만 추천하며, 선택하지 않은 생활 조건은 제한하지 않아요.</p></div>
                 </div>
 
                 <LabeledChipField
@@ -2333,15 +2520,15 @@ function ProfileEditor({
                 <LabeledChipField label="선호 종교 (선택)" options={(Object.keys(API_TO_RELIGION) as ApiReligion[]).map((value) => ({ value, label: API_TO_RELIGION[value] }))} selected={preferences.preferredReligions} onToggle={(value) => togglePreference("preferredReligions", value)} />
 
                 <label className="field-block">
-                  <span>원하는 외모·스타일 <small>상대가 직접 작성한 공개 정보와만 비교</small></span>
+                  <span>원하는 외모·스타일 메모 <small>저장만 되며 현재 자동 매칭에는 사용되지 않음</small></span>
                   <textarea value={preferences.desiredAppearance} onChange={(event) => onPreferences((current) => ({ ...current, desiredAppearance: event.target.value }))} maxLength={500} placeholder="예: 자연스럽고 편안한 스타일" />
                 </label>
                 <label className="field-block">
-                  <span>꼭 피하고 싶은 조건 <small>상대에게 공개되지 않음</small></span>
+                  <span>대화 전 확인할 조건 메모 <small>비공개이며 자동 제외 조건이 아님</small></span>
                   <textarea value={preferences.dealbreakers} onChange={(event) => onPreferences((current) => ({ ...current, dealbreakers: event.target.value }))} maxLength={500} />
                 </label>
 
-                <p className="algorithm-note">추천 점수나 상대의 비공개 선호 조건은 노출하지 않으며, 얼굴 분석이나 외모 점수는 사용하지 않아요.</p>
+                <p className="algorithm-note">선택형 조건과 범위는 양쪽의 필수 필터로 적용합니다. 원하는 외모·스타일 및 대화 전 확인 메모는 현재 저장만 되며 자동 필터나 점수에 반영되지 않습니다. 얼굴 분석이나 외모 점수도 사용하지 않아요.</p>
               </>
             )}
           </div>
@@ -2479,10 +2666,12 @@ function MatchDialog({
 }
 
 function SafetyDialog({
+  targetAlias,
   onClose,
   onAction,
   busy,
 }: {
+  targetAlias: string;
   onClose: () => void;
   onAction: (action: SafetyAction) => void;
   busy: boolean;
@@ -2493,13 +2682,33 @@ function SafetyDialog({
       <div className="dialog safety-dialog" role="dialog" aria-modal="true" aria-labelledby="safety-title">
         <button type="button" className="dialog-close" onClick={onClose} aria-label="안전 메뉴 닫기">×</button>
         <span className="safety-dialog-icon">✓</span>
-        <h2 id="safety-title">안전 메뉴</h2>
-        <p>불편한 상황에는 설명 없이도 연결을 멈출 수 있어요. 차단 여부는 상대에게 알리지 않습니다.</p>
+        <h2 id="safety-title">{targetAlias}님 안전 메뉴</h2>
+        <p><strong>{targetAlias}님</strong>과의 연결에 적용됩니다. 불편한 상황에는 설명 없이도 연결을 멈출 수 있고, 차단 여부는 상대에게 알리지 않습니다.</p>
         <div className="safety-actions">
           <button type="button" onClick={onClose} disabled={busy}><span>←</span><div><strong>계속 이용하기</strong><small>아무 조치 없이 닫기</small></div><i>→</i></button>
           <button type="button" onClick={() => onAction("report")} disabled={busy}><span>!</span><div><strong>신고하기</strong><small>운영팀 검토 요청</small></div><i>→</i></button>
           <button type="button" className="danger-action" onClick={() => onAction("block")} disabled={busy}><span>×</span><div><strong>차단하기</strong><small>추천과 채팅 모두 중단</small></div><i>→</i></button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+function SafetyGuideDialog({ onClose }: { onClose: () => void }) {
+  return (
+    <div className="modal-layer centered" role="presentation">
+      <EscapeListener onEscape={onClose} />
+      <div className="dialog safety-dialog" role="dialog" aria-modal="true" aria-labelledby="safety-guide-title">
+        <button type="button" className="dialog-close" onClick={onClose} aria-label="안전 이용 안내 닫기">×</button>
+        <span className="safety-dialog-icon">✓</span>
+        <h2 id="safety-guide-title">안전 이용 안내</h2>
+        <p>상대별 신고와 차단은 추천 카드의 더보기 또는 채팅방 오른쪽 위 안전 메뉴에서 진행할 수 있어요.</p>
+        <ul className="safety-guide-list">
+          <li>연락처·계좌·정확한 위치를 서둘러 공유하지 마세요.</li>
+          <li>금전 요구나 위협이 있으면 대화를 멈추고 해당 상대의 안전 메뉴에서 신고하세요.</li>
+          <li>프로필 공개 범위는 내 정보 편집에서 언제든 조정할 수 있어요.</li>
+        </ul>
+        <button type="button" className="primary-button" onClick={onClose}>확인했어요</button>
       </div>
     </div>
   );

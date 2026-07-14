@@ -3,6 +3,7 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    readonly headers?: HeadersInit,
   ) {
     super(message);
     this.name = "ApiError";
@@ -30,7 +31,7 @@ export async function withApi(
     if (error instanceof ApiError) {
       return apiJson(
         { error: { code: error.code, message: error.message } },
-        { status: error.status },
+        { status: error.status, headers: error.headers },
       );
     }
 

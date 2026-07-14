@@ -1001,6 +1001,20 @@ select:focus-visible {
   font-weight: 900;
 }
 
+.chat-header-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.chat-header-actions button {
+  width: 31px;
+  height: 31px;
+  border: 0;
+  border-radius: 50%;
+  background: #f5f1ee;
+  font-weight: 900;
+}
+
 .chat-header strong,
 .chat-header span {
   display: block;
@@ -1034,6 +1048,27 @@ select:focus-visible {
   gap: 10px;
   overflow-y: auto;
   padding: 14px 16px 96px;
+}
+
+.older-messages-button,
+.inline-retry {
+  min-height: 40px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: white;
+  color: var(--coral-dark);
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.older-messages-button {
+  align-self: center;
+}
+
+.inline-retry {
+  width: fit-content;
+  margin-top: 9px;
 }
 
 .match-day {
@@ -1798,6 +1833,20 @@ select:focus-visible {
   display: block;
 }
 
+.safety-guide-list {
+  display: grid;
+  gap: 9px;
+  margin: 0 0 22px;
+  padding: 0 0 0 20px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.safety-guide-list li::marker {
+  color: var(--coral);
+}
+
 .safety-actions strong {
   font-size: 10px;
 }
@@ -1929,6 +1978,91 @@ select:focus-visible {
 
   .toast {
     bottom: calc(92px + env(safe-area-inset-bottom));
+  }
+
+  .phone-shell p {
+    font-size: 13px;
+    line-height: 1.55;
+  }
+
+  .phone-shell small,
+  .conversation-meta,
+  .message-row time,
+  .match-day {
+    font-size: 11px;
+  }
+
+  .round-button,
+  .more-button,
+  .chat-header > button,
+  .chat-header-actions button,
+  .sheet-header button,
+  .dialog-close,
+  .message-form button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .chat-header > button,
+  .chat-header-actions button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .chat-header {
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .chat-header strong {
+    font-size: 14px;
+  }
+
+  .chat-header div > span,
+  .chat-safety-note {
+    font-size: 12px;
+  }
+
+  .message-bubble {
+    font-size: 14px;
+  }
+
+  .message-form input,
+  .field-block input:not([type="range"]),
+  .field-block select,
+  .field-block textarea,
+  .preference-card select,
+  .range-values input {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .field-block > span,
+  .option-field legend,
+  .preference-card-title strong,
+  .privacy-banner strong,
+  .safety-actions strong {
+    font-size: 13px;
+  }
+
+  .field-block small,
+  .privacy-banner p,
+  .algorithm-note,
+  .optional-label,
+  .safety-actions small {
+    font-size: 11px;
+  }
+
+  .option-grid button,
+  .chip-select-grid button,
+  .older-messages-button,
+  .inline-retry {
+    min-height: 44px;
+    font-size: 12px;
+  }
+
+  .safety-actions button {
+    min-height: 56px;
   }
 }
 

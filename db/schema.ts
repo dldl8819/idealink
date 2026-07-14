@@ -112,6 +112,10 @@ export const profiles = sqliteTable(
     drinking: text("drinking").$type<DrinkingOption>().notNull(),
     religion: text("religion").$type<ReligionOption>().notNull(),
     appearance: text("appearance").notNull(),
+    styleTags: text("style_tags", { mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'`),
     bio: text("bio").notNull(),
     interests: text("interests", { mode: "json" })
       .$type<string[]>()
@@ -232,6 +236,7 @@ export const matches = sqliteTable(
       .notNull()
       .default(sql`(unixepoch())`),
     lastMessageAt: integer("last_message_at"),
+    endedAt: integer("ended_at"),
   },
   (table) => [
     uniqueIndex("matches_pair_unique").on(table.userAId, table.userBId),
@@ -259,7 +264,7 @@ export const messages = sqliteTable(
   },
   (table) => [
     index("messages_match_created_idx").on(table.matchId, table.createdAt),
-    index("messages_sender_idx").on(table.senderId),
+    index("messages_sender_created_idx").on(table.senderId, table.createdAt),
   ],
 );
 
@@ -300,6 +305,11 @@ export const reports = sqliteTable(
       .default(sql`(unixepoch())`),
   },
   (table) => [
+    index("reports_pair_created_idx").on(
+      table.reporterId,
+      table.reportedId,
+      table.createdAt,
+    ),
     index("reports_reported_created_idx").on(table.reportedId, table.createdAt),
     index("reports_reporter_created_idx").on(table.reporterId, table.createdAt),
     check("reports_not_self_check", sql`${table.reporterId} != ${table.reportedId}`),
